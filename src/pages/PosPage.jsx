@@ -1,12 +1,13 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Barcode,
+  Camera,
   CheckCircle2,
   CreditCard,
   Info,
   Minus,
   Plus,
-  Search,
   ShoppingCart,
   Trash2,
   UserPlus,
@@ -17,8 +18,11 @@ import { useStore } from '../contexts/StoreContext.jsx';
 import { useToast } from '../contexts/ToastContext.jsx';
 import { dataService } from '../services/dataService.js';
 import { calculateBill, validateCartStock } from '../utils/billing.js';
+import { resolveScannedVariant } from '../utils/barcode.js';
 import { CATEGORIES, PAYMENT_METHODS } from '../utils/constants.js';
 import { formatCurrency, toMinorUnits } from '../utils/currency.js';
+import { useBarcodeScanner } from '../hooks/useBarcodeScanner.js';
+import BarcodeScannerModal from '../components/BarcodeScannerModal.jsx';
 import InvoiceModal from '../components/InvoiceModal.jsx';
 
 export default function PosPage() {
@@ -43,6 +47,10 @@ export default function PosPage() {
   const [showNewCust, setShowNewCust] = useState(false);
   const [newCustForm, setNewCustForm] = useState({ name: '', phone: '' });
 
+  // Barcode camera scanner + feedback
+  const [showScanner, setShowScanner] = useState(false);
+  const [scanFeedback, setScanFeedback] = useState(null);
+
   const variantsMap = useMemo(() => new Map(variants.map((v) => [v.id, v])), [variants]);
 
   const activeVariants = useMemo(() => {
@@ -61,65 +69,116 @@ export default function PosPage() {
     });
   }, [variants, search, categoryFilter, sizeFilter]);
 
-  const addVariantToCart = (variant) => {
-    if (variant.active === false) {
-      notify('This variant is inactive and cannot be billed.', 'warning');
-      return;
-    }
-    if ((variant.stockQty || 0) <= 0) {
-      notify(`${variant.productName} (${variant.size}/${variant.color}) is out of stock.`, 'error');
-      return;
-    }
-
-    setCart((prev) => {
-      const existingIdx = prev.findIndex((i) => i.variantId === variant.id);
-      if (existingIdx >= 0) {
-        const currentQty = prev[existingIdx].quantity;
-        if (currentQty + 1 > variant.stockQty) {
-          notify(
-            `Cannot exceed available stock (${variant.stockQty}) for ${variant.productName}.`,
-            'warning'
-          );
-          return prev;
-        }
-        return prev.map((item, idx) =>
-          idx === existingIdx ? { ...item, quantity: item.quantity + 1 } : item
-        );
+  const addVariantToCart = useCallback(
+    (variant) => {
+      if (variant.active === false) {
+        notify('This variant is inactive and cannot be billed.', 'warning');
+        return false;
       }
-      return [
-        ...prev,
-        {
-          variantId: variant.id,
-          productName: variant.productName,
-          sku: variant.sku,
-          size: variant.size,
-          color: variant.color,
-          unitSellingPriceMinor: variant.sellingPriceMinor,
-          purchasePriceMinor: variant.purchasePriceMinor,
-          gstRate: variant.gstRate ?? settings.defaultGstRate ?? 5,
-          quantity: 1,
-          itemDiscountType: 'flat',
-          itemDiscountRaw: '',
-        },
-      ];
-    });
-  };
+      if ((variant.stockQty || 0) <= 0) {
+        notify(`${variant.productName} (${variant.size}/${variant.color}) is out of stock.`, 'error');
+        return false;
+      }
 
-  // Barcode scanner Enter-key quick add
-  const handleSearchKeyDown = (e) => {
+      let addedOk = true;
+      setCart((prev) => {
+        const existingIdx = prev.findIndex((i) => i.variantId === variant.id);
+        if (existingIdx >= 0) {
+          const currentQty = prev[existingIdx].quantity;
+          if (currentQty + 1 > variant.stockQty) {
+            notify(
+              `Cannot exceed available stock (${variant.stockQty}) for ${variant.productName}.`,
+              'warning'
+            );
+            addedOk = false;
+            return prev;
+          }
+          return prev.map((item, idx) =>
+            idx === existingIdx ? { ...item, quantity: item.quantity + 1 } : item
+          );
+        }
+        return [
+          ...prev,
+          {
+            variantId: variant.id,
+            productName: variant.productName,
+            sku: variant.sku,
+            size: variant.size,
+            color: variant.color,
+            unitSellingPriceMinor: variant.sellingPriceMinor,
+            purchasePriceMinor: variant.purchasePriceMinor,
+            gstRate: variant.gstRate ?? settings.defaultGstRate ?? 5,
+            quantity: 1,
+            itemDiscountType: 'flat',
+            itemDiscountRaw: '',
+          },
+        ];
+      });
+      return addedOk;
+    },
+    [notify, settings.defaultGstRate]
+  );
+
+  const handleBarcodeLookupAndAdd = useCallback(
+    async (rawCode) => {
+      const code = String(rawCode || '').trim();
+      if (!code) return false;
+
+      let resolved = resolveScannedVariant(code, variants);
+      if (resolved.status === 'unknown') {
+        const remote = await dataService.findVariantByBarcode(code);
+        if (remote) {
+          resolved = resolveScannedVariant(code, [remote]);
+        }
+      }
+
+      if (resolved.status !== 'found') {
+        setScanFeedback({ ok: false, code, message: resolved.message });
+        notify(resolved.message, resolved.status === 'inactive' ? 'warning' : 'error');
+        return false;
+      }
+
+      const variant = resolved.variant;
+      const existingInCart = cart.find((c) => c.variantId === variant.id);
+      if (existingInCart && existingInCart.quantity + 1 > variant.stockQty) {
+        const msg = `Cannot exceed available stock (${variant.stockQty}) for ${variant.productName} (${variant.size}/${variant.color}).`;
+        setScanFeedback({ ok: false, code, message: msg });
+        notify(msg, 'warning');
+        return false;
+      }
+
+      const ok = addVariantToCart(variant);
+      if (ok) {
+        const newQty = (existingInCart?.quantity || 0) + 1;
+        const msg = `Added ${variant.productName} (${variant.size}/${variant.color}) • Qty in cart: ${newQty} / ${variant.stockQty} in stock`;
+        setScanFeedback({ ok: true, code, message: msg });
+        notify(msg, 'success', 2200);
+      }
+      return ok;
+    },
+    [variants, cart, addVariantToCart, notify]
+  );
+
+  // Global USB / Bluetooth keyboard-wedge barcode listener
+  useBarcodeScanner({
+    enabled: !showScanner && !showNewCust && !completedSale,
+    onScan: (code) => handleBarcodeLookupAndAdd(code),
+  });
+
+  // Barcode scanner Enter-key quick add in search bar
+  const handleSearchKeyDown = async (e) => {
     if (e.key !== 'Enter') return;
-    const code = search.trim().toLowerCase();
+    const code = search.trim();
     if (!code) return;
-    const exact = variants.find(
+    const matched = variants.find(
       (v) =>
-        v.active !== false &&
-        (v.barcode?.toLowerCase() === code || v.sku?.toLowerCase() === code)
+        v.barcode?.toLowerCase() === code.toLowerCase() ||
+        v.sku?.toLowerCase() === code.toLowerCase()
     );
-    if (exact) {
+    if (matched || /^\d{8,14}$/.test(code)) {
       e.preventDefault();
-      addVariantToCart(exact);
-      setSearch('');
-      notify(`Scanned: ${exact.productName} (${exact.size}/${exact.color})`, 'success', 2000);
+      const ok = await handleBarcodeLookupAndAdd(code);
+      if (ok) setSearch('');
     }
   };
 
@@ -193,7 +252,7 @@ export default function PosPage() {
     }
   };
 
-  const handleCompleteSale = async () => {
+  const handleCompleteSale = useCallback(async () => {
     const stockCheck = validateCartStock(cart, variantsMap);
     if (!stockCheck.valid) {
       notify(stockCheck.errors[0], 'error');
@@ -234,6 +293,7 @@ export default function PosPage() {
       setCart([]);
       setBillDiscountInput('');
       setSelectedCustomerId('');
+      setScanFeedback(null);
       notify(`Invoice ${sale.invoiceNumber} completed & stock updated!`, 'success');
       searchInputRef.current?.focus();
     } catch (err) {
@@ -241,31 +301,109 @@ export default function PosPage() {
     } finally {
       setSubmitting(false);
     }
-  };
+  }, [
+    cart,
+    variantsMap,
+    customers,
+    selectedCustomerId,
+    billDiscountType,
+    billDiscountInput,
+    paymentMethod,
+    user,
+    notify,
+  ]);
+
+  // Fast cashier keyboard shortcuts: F2 focus search, F3 camera scan, F9 complete sale
+  useEffect(() => {
+    const onShortcut = (e) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === 'F3') {
+        e.preventDefault();
+        setShowScanner(true);
+      } else if (e.key === 'F9' && cart.length > 0 && !submitting && !showScanner) {
+        e.preventDefault();
+        handleCompleteSale();
+      } else if (e.key === 'Escape' && showScanner) {
+        setShowScanner(false);
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, [cart.length, submitting, showScanner, handleCompleteSale]);
 
   return (
     <div className="pos-layout">
       {/* Left: Search, Scanner & Catalog */}
       <div className="card">
-        <div className="flex items-center gap-2 mb-3">
-          <div className="input-icon-wrap" style={{ flex: 1 }}>
+        <div className="flex items-center gap-2 mb-2 wrap">
+          <div className="input-icon-wrap" style={{ flex: 1, minWidth: 220 }}>
             <Barcode size={17} className="text-green" />
             <input
               ref={searchInputRef}
               className="input"
-              placeholder="Scan barcode & press Enter, or search name / SKU..."
+              placeholder="Scan USB barcode or search name / SKU (F2)..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={handleSearchKeyDown}
               autoFocus
             />
           </div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setShowScanner(true)}
+          >
+            <Camera size={16} />
+            Scan Barcode (F3)
+          </button>
           {search && (
             <button type="button" className="btn btn-secondary" onClick={() => setSearch('')}>
               Clear
             </button>
           )}
         </div>
+
+        <div className="flex items-center justify-between wrap gap-2 mb-3 text-muted" style={{ fontSize: 11.5 }}>
+          <span>Shortcuts: <strong className="text-secondary">F2</strong> Search • <strong className="text-secondary">F3</strong> Camera Scan • <strong className="text-secondary">F9</strong> Complete Sale</span>
+          <span>USB / Bluetooth keyboard scanners active</span>
+        </div>
+
+        {scanFeedback && (
+          <div
+            className="mb-3 flex items-center justify-between gap-2"
+            style={{
+              background: scanFeedback.ok ? 'var(--green-soft)' : 'var(--danger-soft)',
+              border: `1px solid ${
+                scanFeedback.ok ? 'var(--green-border)' : 'rgba(255,82,82,0.4)'
+              }`,
+              borderRadius: 10,
+              padding: '9px 12px',
+              fontSize: 12.5,
+            }}
+          >
+            <div className="flex items-center gap-2">
+              {scanFeedback.ok ? (
+                <CheckCircle2 size={16} className="text-green" />
+              ) : (
+                <AlertCircle size={16} className="text-danger" />
+              )}
+              <span>
+                <strong>{scanFeedback.message}</strong>{' '}
+                <span className="mono text-secondary">[{scanFeedback.code}]</span>
+              </span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 24, height: 24 }}
+              onClick={() => setScanFeedback(null)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
 
         <div className="flex items-center justify-between wrap gap-2 mb-3">
           <div className="tabs">
@@ -673,6 +811,17 @@ export default function PosPage() {
           </div>
         </div>
       )}
+
+      {/* Camera Barcode Scanner Modal */}
+      <BarcodeScannerModal
+        isOpen={showScanner}
+        onClose={() => setShowScanner(false)}
+        onDetected={handleBarcodeLookupAndAdd}
+        title="Scan Barcode — Billing / POS"
+        subtitle="Scan product barcode via webcam/mobile camera or USB scanner to add to cart."
+        autoCloseOnSuccess={false}
+        lastScanFeedback={scanFeedback}
+      />
 
       {/* Post-checkout Invoice Modal */}
       <InvoiceModal

@@ -10,7 +10,7 @@ A modern black-and-green clothing retail billing, POS, inventory, supplier purch
   - **Admin**: Full access to Dashboard, POS, Products, Inventory, Customers, Suppliers & Purchases, Returns & Exchanges, Reports, Staff & Roles, and Settings.
   - **Staff**: Products, Inventory, Suppliers & Purchases, POS Billing, Customers, Returns & Exchanges, and Reports.
   - **Cashier**: POS Billing, Customers, and Permitted Billing History.
-- **Product & Variant Management**: Separate stock tracking per Size (`XS`–`XXL`) and Color combination, Categories (`Men`, `Women`, `Kids`, `Accessories`), SKU & EAN-13 barcode generation, visual barcode labels, and barcode scanner Enter-key lookup.
+- **Product & Variant Management**: Separate stock tracking per Size (`XS`–`XXL`) and Color combination, Categories (`Men`, `Women`, `Kids`, `Accessories`), unique EAN-13 & Code 128 barcode generation with duplicate protection, downloadable PNG/PDF labels, bulk label printing, and live camera + USB/Bluetooth barcode scanning (`F2` search, `F3` camera scan, `F9` complete sale).
 - **Fast POS Billing**:
   - Prevents overselling (UI validation + atomic Firestore transactions).
   - Integer minor-unit currency arithmetic (paise/cents) with documented calculation order:

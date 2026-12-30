@@ -1,5 +1,10 @@
 import { DEFAULT_SETTINGS } from '../utils/constants.js';
 import { calculateBill, validateCartStock } from '../utils/billing.js';
+import {
+  detectBarcodeFormat,
+  generateUniqueBarcode,
+  validateVariantBarcodes,
+} from '../utils/barcode.js';
 import { applyStockDelta, calculatePurchaseTotal, validatePurchaseLines } from '../utils/inventory.js';
 import { calculateReturnAndExchange } from '../utils/returns.js';
 import { buildSampleData } from './seedData.js';
@@ -159,6 +164,29 @@ export const demoActions = {
   async saveProductWithVariants(productPayload, variantPayloads) {
     const state = loadState();
     const now = new Date().toISOString();
+    const usedBarcodes = new Set(state.variants.map((v) => v.barcode).filter(Boolean));
+
+    const preparedPayloads = variantPayloads.map((v) => {
+      const assignedBarcode =
+        String(v.barcode || '').trim() ||
+        generateUniqueBarcode({
+          format: v.barcodeFormat || 'EAN13',
+          existingBarcodes: usedBarcodes,
+          hint: v.sku || productPayload.name,
+        });
+      usedBarcodes.add(assignedBarcode);
+      return {
+        ...v,
+        barcode: assignedBarcode,
+        barcodeFormat: detectBarcodeFormat(assignedBarcode, v.barcodeFormat || 'AUTO') || 'CODE128',
+      };
+    });
+
+    const barcodeCheck = validateVariantBarcodes(preparedPayloads, state.variants);
+    if (!barcodeCheck.valid) {
+      throw new Error(barcodeCheck.errors[0]);
+    }
+
     const productId = productPayload.id || makeId('prod');
     const productDoc = {
       ...productPayload,
@@ -175,7 +203,7 @@ export const demoActions = {
       state.products.unshift(productDoc);
     }
 
-    for (const v of variantPayloads) {
+    for (const v of preparedPayloads) {
       const variantId = v.id || makeId('var');
       const vDoc = {
         ...v,
@@ -206,9 +234,29 @@ export const demoActions = {
     const state = loadState();
     const now = new Date().toISOString();
     const id = variantPayload.id || makeId('var');
-    const doc = {
+    const assignedBarcode =
+      String(variantPayload.barcode || '').trim() ||
+      generateUniqueBarcode({
+        format: variantPayload.barcodeFormat || 'EAN13',
+        existingBarcodes: state.variants.map((v) => v.barcode),
+        hint: variantPayload.sku || variantPayload.productName,
+      });
+
+    const candidate = {
       ...variantPayload,
       id,
+      barcode: assignedBarcode,
+      barcodeFormat:
+        detectBarcodeFormat(assignedBarcode, variantPayload.barcodeFormat || 'AUTO') || 'CODE128',
+    };
+
+    const barcodeCheck = validateVariantBarcodes([candidate], state.variants);
+    if (!barcodeCheck.valid) {
+      throw new Error(barcodeCheck.errors[0]);
+    }
+
+    const doc = {
+      ...candidate,
       updatedAt: now,
       createdAt: variantPayload.createdAt || now,
     };
@@ -220,6 +268,40 @@ export const demoActions = {
     }
     saveState(state);
     return doc;
+  },
+
+  async bulkGenerateBarcodes(variantIds, format = 'EAN13', overwriteExisting = false) {
+    const state = loadState();
+    const now = new Date().toISOString();
+    const targetSet = new Set(variantIds);
+    const usedBarcodes = new Set(
+      state.variants
+        .filter((v) => !(targetSet.has(v.id) && overwriteExisting))
+        .map((v) => v.barcode)
+        .filter(Boolean)
+    );
+
+    let updatedCount = 0;
+    state.variants = state.variants.map((v) => {
+      if (!targetSet.has(v.id)) return v;
+      if (v.barcode && !overwriteExisting) return v;
+      const nextCode = generateUniqueBarcode({
+        format,
+        existingBarcodes: usedBarcodes,
+        hint: v.sku || v.productName,
+      });
+      usedBarcodes.add(nextCode);
+      updatedCount += 1;
+      return {
+        ...v,
+        barcode: nextCode,
+        barcodeFormat: format,
+        updatedAt: now,
+      };
+    });
+
+    saveState(state);
+    return updatedCount;
   },
 
   async toggleVariantActive(variantId, active) {

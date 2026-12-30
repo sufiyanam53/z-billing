@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownUp,
+  Barcode,
   Boxes,
+  Camera,
   History,
   PlusCircle,
   Search,
@@ -13,7 +15,10 @@ import { useStore } from '../contexts/StoreContext.jsx';
 import { useToast } from '../contexts/ToastContext.jsx';
 import { dataService } from '../services/dataService.js';
 import { CATEGORIES, SIZES } from '../utils/constants.js';
+import { formatCurrency } from '../utils/currency.js';
 import { getStockStatus } from '../utils/inventory.js';
+import { useBarcodeScanner } from '../hooks/useBarcodeScanner.js';
+import BarcodeScannerModal from '../components/BarcodeScannerModal.jsx';
 
 export default function InventoryPage() {
   const { user } = useAuth();
@@ -32,6 +37,48 @@ export default function InventoryPage() {
   const [adjustReason, setAdjustReason] = useState('');
   const [adjustDate, setAdjustDate] = useState(new Date().toISOString().slice(0, 10));
   const [saving, setSaving] = useState(false);
+
+  const [showScanner, setShowScanner] = useState(false);
+  const [scannedVariantId, setScannedVariantId] = useState(null);
+  const [scanFeedback, setScanFeedback] = useState(null);
+
+  const scannedVariant = useMemo(
+    () => variants.find((v) => v.id === scannedVariantId) || null,
+    [variants, scannedVariantId]
+  );
+
+  const handleInventoryScan = useCallback(
+    async (rawCode) => {
+      const code = String(rawCode || '').trim();
+      if (!code) return false;
+      const lower = code.toLowerCase();
+      let found =
+        variants.find((v) => String(v.barcode || '').trim().toLowerCase() === lower) ||
+        variants.find((v) => String(v.sku || '').trim().toLowerCase() === lower);
+      if (!found) {
+        found = await dataService.findVariantByBarcode(code);
+      }
+      if (!found) {
+        const msg = `Unknown barcode "${code}". No inventory item matched.`;
+        setScanFeedback({ ok: false, code, message: msg });
+        notify(msg, 'error');
+        return false;
+      }
+      setTab('stock');
+      setSearch(found.barcode || found.sku);
+      setScannedVariantId(found.id);
+      const msg = `${found.productName} (${found.size}/${found.color}) • Stock: ${found.stockQty}`;
+      setScanFeedback({ ok: true, code, message: msg });
+      notify(msg, 'success');
+      return true;
+    },
+    [variants, notify]
+  );
+
+  useBarcodeScanner({
+    enabled: !showScanner && !adjustTarget,
+    onScan: handleInventoryScan,
+  });
 
   const enriched = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -167,11 +214,27 @@ export default function InventoryPage() {
                 <Search size={15} />
                 <input
                   className="input"
-                  placeholder="Search SKU, product, color..."
+                  placeholder="Search or scan barcode, SKU, color..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && search.trim()) {
+                      handleInventoryScan(search.trim());
+                    }
+                  }}
                 />
               </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setScanFeedback(null);
+                  setShowScanner(true);
+                }}
+              >
+                <Camera size={16} />
+                Scan Barcode
+              </button>
               <select
                 className="select"
                 style={{ width: 140 }}
@@ -213,6 +276,56 @@ export default function InventoryPage() {
           )}
         </div>
       </div>
+
+      {/* Scanned Variant Quick Details & Stock Adjustment */}
+      {scannedVariant && (
+        <div
+          className="card flex items-center justify-between wrap gap-3"
+          style={{ borderColor: 'var(--green-border)', background: 'rgba(0,200,83,0.06)' }}
+        >
+          <div>
+            <div className="flex items-center gap-2">
+              <Barcode size={16} className="text-green" />
+              <strong style={{ fontSize: 15 }}>{scannedVariant.productName}</strong>
+              <span className="badge badge-neutral">
+                {scannedVariant.size} • {scannedVariant.color}
+              </span>
+              <span className="badge badge-green">Stock: {scannedVariant.stockQty}</span>
+            </div>
+            <div className="text-secondary mt-2" style={{ fontSize: 12.5 }}>
+              SKU: <span className="mono">{scannedVariant.sku}</span> • Barcode:{' '}
+              <span className="mono">{scannedVariant.barcode}</span> • Selling:{' '}
+              {formatCurrency(scannedVariant.sellingPriceMinor, settings)}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 wrap">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => openAdjustModal(scannedVariant, 'in')}
+            >
+              <PlusCircle size={14} /> Stock In (+)
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => openAdjustModal(scannedVariant, 'out')}
+            >
+              <ArrowDownUp size={14} className="text-warning" /> Adjust Stock
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setScannedVariantId(null);
+                setSearch('');
+              }}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
 
       {tab === 'stock' ? (
         <div className="card">
@@ -430,6 +543,16 @@ export default function InventoryPage() {
           </div>
         </div>
       )}
+
+      <BarcodeScannerModal
+        isOpen={showScanner}
+        onClose={() => setShowScanner(false)}
+        onDetected={handleInventoryScan}
+        title="Scan Barcode — Inventory & Stock Entry"
+        subtitle="Scan a clothing item barcode to inspect stock and adjust inventory."
+        autoCloseOnSuccess
+        lastScanFeedback={scanFeedback}
+      />
     </div>
   );
 }

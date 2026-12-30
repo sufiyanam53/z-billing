@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Edit3, FileText, Plus, Trash2, Truck, X } from 'lucide-react';
+import React, { useCallback, useMemo, useState } from 'react';
+import { Barcode, Camera, Edit3, FileText, Plus, Trash2, Truck, X } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext.jsx';
 import { useStore } from '../contexts/StoreContext.jsx';
 import { useToast } from '../contexts/ToastContext.jsx';
@@ -7,6 +7,7 @@ import { dataService } from '../services/dataService.js';
 import { formatCurrency, fromMinorUnits, toMinorUnits } from '../utils/currency.js';
 import { calculatePurchaseTotal } from '../utils/inventory.js';
 import { EmptyState } from '../components/CommonStates.jsx';
+import BarcodeScannerModal from '../components/BarcodeScannerModal.jsx';
 
 export default function SuppliersPage() {
   const { user } = useAuth();
@@ -17,6 +18,9 @@ export default function SuppliersPage() {
   const [supplierFilter, setSupplierFilter] = useState('all');
   const [supplierModal, setSupplierModal] = useState(null);
   const [showPurchaseModal, setShowPurchaseModal] = useState(false);
+  const [showPurchaseScanner, setShowPurchaseScanner] = useState(false);
+  const [purchaseScanCode, setPurchaseScanCode] = useState('');
+  const [purchaseScanFeedback, setPurchaseScanFeedback] = useState(null);
   const [saving, setSaving] = useState(false);
 
   const [purchaseForm, setPurchaseForm] = useState({
@@ -62,6 +66,8 @@ export default function SuppliersPage() {
   };
 
   const openNewPurchaseModal = () => {
+    setPurchaseScanCode('');
+    setPurchaseScanFeedback(null);
     setPurchaseForm({
       supplierId: suppliers[0]?.id || '',
       purchaseInvoiceNumber: `PUR-${Date.now().toString().slice(-6)}`,
@@ -77,6 +83,56 @@ export default function SuppliersPage() {
     });
     setShowPurchaseModal(true);
   };
+
+  const handlePurchaseScan = useCallback(
+    async (rawCode) => {
+      const code = String(rawCode || '').trim();
+      if (!code) return false;
+      const lower = code.toLowerCase();
+      let found =
+        variants.find((v) => String(v.barcode || '').trim().toLowerCase() === lower) ||
+        variants.find((v) => String(v.sku || '').trim().toLowerCase() === lower);
+      if (!found) {
+        found = await dataService.findVariantByBarcode(code);
+      }
+      if (!found) {
+        const msg = `Unknown barcode "${code}". Add the product first in Products.`;
+        setPurchaseScanFeedback({ ok: false, code, message: msg });
+        notify(msg, 'error');
+        return false;
+      }
+
+      setPurchaseForm((prev) => {
+        const existingIdx = prev.lines.findIndex((l) => l.variantId === found.id);
+        if (existingIdx >= 0) {
+          const nextLines = prev.lines.map((l, i) =>
+            i === existingIdx
+              ? { ...l, quantity: String((Number(l.quantity) || 0) + 1) }
+              : l
+          );
+          return { ...prev, lines: nextLines };
+        }
+        const cleanedLines = prev.lines.filter((l) => l.variantId);
+        return {
+          ...prev,
+          lines: [
+            ...cleanedLines,
+            {
+              variantId: found.id,
+              quantity: '1',
+              unitCost: String(fromMinorUnits(found.purchasePriceMinor)),
+            },
+          ],
+        };
+      });
+
+      const msg = `Added ${found.productName} (${found.size}/${found.color}) to purchase`;
+      setPurchaseScanFeedback({ ok: true, code, message: msg });
+      notify(msg, 'success', 2000);
+      return true;
+    },
+    [variants, notify]
+  );
 
   const handleSavePurchase = async (e) => {
     e.preventDefault();
@@ -440,6 +496,46 @@ export default function SuppliersPage() {
                   </div>
                 </div>
 
+                <div
+                  style={{
+                    background: '#141414',
+                    border: '1px solid var(--border-color)',
+                    borderRadius: 10,
+                    padding: 10,
+                  }}
+                >
+                  <div className="flex items-center gap-2 wrap">
+                    <div className="input-icon-wrap" style={{ flex: 1, minWidth: 220 }}>
+                      <Barcode size={15} className="text-green" />
+                      <input
+                        className="input mono"
+                        placeholder="Scan product barcode to add/increment purchase line..."
+                        value={purchaseScanCode}
+                        onChange={(e) => setPurchaseScanCode(e.target.value)}
+                        onKeyDown={async (e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if (purchaseScanCode.trim()) {
+                              const ok = await handlePurchaseScan(purchaseScanCode);
+                              if (ok) setPurchaseScanCode('');
+                            }
+                          }
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setPurchaseScanFeedback(null);
+                        setShowPurchaseScanner(true);
+                      }}
+                    >
+                      <Camera size={15} className="text-green" /> Scan Camera
+                    </button>
+                  </div>
+                </div>
+
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <strong style={{ fontSize: 13.5 }}>Purchased Items</strong>
@@ -574,6 +670,16 @@ export default function SuppliersPage() {
           </div>
         </div>
       )}
+
+      <BarcodeScannerModal
+        isOpen={showPurchaseScanner}
+        onClose={() => setShowPurchaseScanner(false)}
+        onDetected={handlePurchaseScan}
+        title="Scan Barcode — Supplier Purchase"
+        subtitle="Scan incoming stock items to add or increment quantities in this purchase invoice."
+        autoCloseOnSuccess={false}
+        lastScanFeedback={purchaseScanFeedback}
+      />
     </div>
   );
 }

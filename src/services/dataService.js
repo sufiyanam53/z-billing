@@ -14,6 +14,11 @@ import { createUserWithEmailAndPassword, signOut as fbSignOut } from 'firebase/a
 import { db, getSecondaryAuth, isFirebaseConfigured } from './firebase.js';
 import { DEFAULT_SETTINGS } from '../utils/constants.js';
 import { calculateBill, validateCartStock } from '../utils/billing.js';
+import {
+  detectBarcodeFormat,
+  generateUniqueBarcode,
+  validateVariantBarcodes,
+} from '../utils/barcode.js';
 import { applyStockDelta, calculatePurchaseTotal, validatePurchaseLines } from '../utils/inventory.js';
 import { calculateReturnAndExchange } from '../utils/returns.js';
 import { demoActions, loadState, subscribeDemoStore } from './demoStore.js';
@@ -118,6 +123,31 @@ export const dataService = {
     if (!isFirebaseConfigured()) {
       return demoActions.saveProductWithVariants(productPayload, variantPayloads);
     }
+    const existingSnap = await getDocs(collection(db, 'variants'));
+    const existingVariants = existingSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const usedBarcodes = new Set(existingVariants.map((v) => v.barcode).filter(Boolean));
+
+    const preparedPayloads = variantPayloads.map((v) => {
+      const assignedBarcode =
+        String(v.barcode || '').trim() ||
+        generateUniqueBarcode({
+          format: v.barcodeFormat || 'EAN13',
+          existingBarcodes: usedBarcodes,
+          hint: v.sku || productPayload.name,
+        });
+      usedBarcodes.add(assignedBarcode);
+      return {
+        ...v,
+        barcode: assignedBarcode,
+        barcodeFormat: detectBarcodeFormat(assignedBarcode, v.barcodeFormat || 'AUTO') || 'CODE128',
+      };
+    });
+
+    const barcodeCheck = validateVariantBarcodes(preparedPayloads, existingVariants);
+    if (!barcodeCheck.valid) {
+      throw new Error(barcodeCheck.errors[0]);
+    }
+
     const now = new Date().toISOString();
     const productRef = productPayload.id
       ? doc(db, 'products', productPayload.id)
@@ -133,7 +163,7 @@ export const dataService = {
 
     await setDoc(productRef, productDoc, { merge: true });
 
-    for (const v of variantPayloads) {
+    for (const v of preparedPayloads) {
       const variantRef = v.id ? doc(db, 'variants', v.id) : doc(collection(db, 'variants'));
       const vDoc = {
         ...v,
@@ -155,18 +185,104 @@ export const dataService = {
 
   async saveVariant(variantPayload) {
     if (!isFirebaseConfigured()) return demoActions.saveVariant(variantPayload);
+    const existingSnap = await getDocs(collection(db, 'variants'));
+    const existingVariants = existingSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+
     const now = new Date().toISOString();
     const ref = variantPayload.id
       ? doc(db, 'variants', variantPayload.id)
       : doc(collection(db, 'variants'));
-    const docData = {
+
+    const assignedBarcode =
+      String(variantPayload.barcode || '').trim() ||
+      generateUniqueBarcode({
+        format: variantPayload.barcodeFormat || 'EAN13',
+        existingBarcodes: existingVariants.map((v) => v.barcode),
+        hint: variantPayload.sku || variantPayload.productName,
+      });
+
+    const candidate = {
       ...variantPayload,
       id: ref.id,
+      barcode: assignedBarcode,
+      barcodeFormat:
+        detectBarcodeFormat(assignedBarcode, variantPayload.barcodeFormat || 'AUTO') || 'CODE128',
+    };
+
+    const barcodeCheck = validateVariantBarcodes([candidate], existingVariants);
+    if (!barcodeCheck.valid) {
+      throw new Error(barcodeCheck.errors[0]);
+    }
+
+    const docData = {
+      ...candidate,
       updatedAt: now,
       createdAt: variantPayload.createdAt || now,
     };
     await setDoc(ref, docData, { merge: true });
     return docData;
+  },
+
+  async bulkGenerateBarcodes(variantIds, format = 'EAN13', overwriteExisting = false) {
+    if (!isFirebaseConfigured()) {
+      return demoActions.bulkGenerateBarcodes(variantIds, format, overwriteExisting);
+    }
+    const existingSnap = await getDocs(collection(db, 'variants'));
+    const existingVariants = existingSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const targetSet = new Set(variantIds);
+    const usedBarcodes = new Set(
+      existingVariants
+        .filter((v) => !(targetSet.has(v.id) && overwriteExisting))
+        .map((v) => v.barcode)
+        .filter(Boolean)
+    );
+
+    const now = new Date().toISOString();
+    const updates = [];
+    for (const v of existingVariants) {
+      if (!targetSet.has(v.id)) continue;
+      if (v.barcode && !overwriteExisting) continue;
+      const nextCode = generateUniqueBarcode({
+        format,
+        existingBarcodes: usedBarcodes,
+        hint: v.sku || v.productName,
+      });
+      usedBarcodes.add(nextCode);
+      updates.push(
+        updateDoc(doc(db, 'variants', v.id), {
+          barcode: nextCode,
+          barcodeFormat: format,
+          updatedAt: now,
+        })
+      );
+    }
+    await Promise.all(updates);
+    return updates.length;
+  },
+
+  async findVariantByBarcode(rawCode) {
+    const clean = String(rawCode || '').trim();
+    if (!clean) return null;
+    if (!isFirebaseConfigured()) {
+      const state = loadState();
+      const lower = clean.toLowerCase();
+      return (
+        state.variants.find((v) => String(v.barcode || '').trim().toLowerCase() === lower) ||
+        state.variants.find((v) => String(v.sku || '').trim().toLowerCase() === lower) ||
+        null
+      );
+    }
+    const qBarcode = query(collection(db, 'variants'), where('barcode', '==', clean));
+    const snap = await getDocs(qBarcode);
+    if (!snap.empty) {
+      return { id: snap.docs[0].id, ...snap.docs[0].data() };
+    }
+    const qSku = query(collection(db, 'variants'), where('sku', '==', clean.toUpperCase()));
+    const skuSnap = await getDocs(qSku);
+    if (!skuSnap.empty) {
+      return { id: skuSnap.docs[0].id, ...skuSnap.docs[0].data() };
+    }
+    return null;
   },
 
   async toggleVariantActive(variantId, active) {
