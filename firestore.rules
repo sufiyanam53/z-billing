@@ -1,0 +1,115 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function hasUserProfile() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function isActiveUser() {
+      return hasUserProfile() && userDoc().data.active == true;
+    }
+
+    function userRole() {
+      return userDoc().data.role;
+    }
+
+    function isAdmin() {
+      return isActiveUser() && userRole() == 'admin';
+    }
+
+    function isStaffOrAdmin() {
+      return isActiveUser() && (userRole() == 'admin' || userRole() == 'staff');
+    }
+
+    function isAnyStoreUser() {
+      return isActiveUser() && (userRole() == 'admin' || userRole() == 'staff' || userRole() == 'cashier');
+    }
+
+    match /users/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /settings/{docId} {
+      allow read: if isAnyStoreUser();
+      allow write: if isAdmin();
+    }
+
+    match /counters/{counterId} {
+      allow read: if isAnyStoreUser();
+      allow create: if isAdmin();
+      allow update: if isAdmin() || (
+        isAnyStoreUser()
+        && counterId == 'invoices'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nextNumber', 'updatedAt'])
+        && request.resource.data.nextNumber == resource.data.nextNumber + 1
+      );
+      allow delete: if false;
+    }
+
+    match /products/{productId} {
+      allow read: if isAnyStoreUser();
+      allow create, update: if isStaffOrAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /variants/{variantId} {
+      allow read: if isAnyStoreUser();
+      allow create: if isStaffOrAdmin();
+      allow update: if isStaffOrAdmin() || (
+        isAnyStoreUser()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stockQty', 'updatedAt'])
+        && request.resource.data.stockQty is int
+        && request.resource.data.stockQty >= 0
+        && request.resource.data.stockQty <= resource.data.stockQty
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /sales/{saleId} {
+      allow read: if isStaffOrAdmin() || (isAnyStoreUser() && resource.data.cashierId == request.auth.uid);
+      allow create: if isAnyStoreUser()
+        && request.resource.data.cashierId == request.auth.uid
+        && request.resource.data.grandTotalMinor is int
+        && request.resource.data.grandTotalMinor >= 0;
+      allow update: if isStaffOrAdmin();
+      allow delete: if false;
+    }
+
+    match /customers/{customerId} {
+      allow read, create, update: if isAnyStoreUser();
+      allow delete: if isAdmin();
+    }
+
+    match /suppliers/{supplierId} {
+      allow read, create, update: if isStaffOrAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /purchases/{purchaseId} {
+      allow read, create: if isStaffOrAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    match /stockMovements/{movementId} {
+      allow read: if isStaffOrAdmin();
+      allow create: if isStaffOrAdmin() || (
+        isAnyStoreUser() && request.resource.data.type == 'sale'
+      );
+      allow update, delete: if false;
+    }
+
+    match /returns/{returnId} {
+      allow read, create: if isStaffOrAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
